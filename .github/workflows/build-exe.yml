@@ -1,3 +1,4 @@
+
 name: Build BACUP EXE
 
 on:
@@ -9,50 +10,131 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
+
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: 2
+      PYTHONUNBUFFERED: "1"
+      MODBOX21_ONEFILE: "1"
+      MODBOX21_EXE_NAME: BACUP
+      MODBOX21_DIST_NAME: BACUP
 
     steps:
-      - name: Checkout source
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
           submodules: recursive
+          lfs: true
 
-      - uses: actions/setup-python@v5
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: "3.12"
 
-      - uses: astral-sh/setup-uv@v4
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v6
         with:
-          workspaces: |
-            py_creation_lib -> py_creation_lib/target
-            bacup/py_bacup_lib -> bacup/py_bacup_lib/target
+          enable-cache: true
+
+      - name: Cache Rust build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            bacup/py_bacup_lib/target
+            py_creation_lib/target
+            build/bacup-packaged-native
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Check source files
+        shell: pwsh
+        run: |
+          git submodule status --recursive
+          Get-PSDrive C
+          Get-PSDrive D
+          if (!(Test-Path "bacup/BACUP.spec")) {
+            throw "BACUP.spec missing"
+          }
+          if (!(Test-Path "py_creation_lib")) {
+            throw "py_creation_lib missing"
+          }
 
       - name: Install dependencies
-        run: uv sync --verbose
-        env:
-          CARGO_TERM_VERBOSE: "true"
-          RUST_BACKTRACE: "1"
+        shell: pwsh
+        run: |
+          $job = Start-Job -ScriptBlock {
+            param($root)
+            Set-Location $root
+            uv sync --verbose
+            if ($LASTEXITCODE -ne 0) {
+              throw "uv sync failed"
+            }
+          } -ArgumentList (Get-Location).Path
+
+          while ($job.State -eq "Running" -or $job.State -eq "NotStarted") {
+            Receive-Job $job
+            Write-Host "=== Build heartbeat $(Get-Date) ==="
+            Get-Process rustc,cargo,link,cl,python,uv -ErrorAction SilentlyContinue |
+              Select-Object ProcessName,Id,CPU,WorkingSet64 |
+              Format-Table -AutoSize
+            Start-Sleep -Seconds 30
+          }
+
+          Receive-Job $job
+          if ($job.State -ne "Completed") {
+            throw "Dependency installation failed"
+          }
+          Remove-Job $job
 
       - name: Build BACUP EXE
         shell: pwsh
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File bacup/build_bacup.ps1
+        run: |
+          $job = Start-Job -ScriptBlock {
+            param($root)
+            Set-Location $root
+            uv run --with pyinstaller pyinstaller bacup/BACUP.spec --noconfirm
+            if ($LASTEXITCODE -ne 0) {
+              throw "PyInstaller failed"
+            }
+          } -ArgumentList (Get-Location).Path
+
+          while ($job.State -eq "Running" -or $job.State -eq "NotStarted") {
+            Receive-Job $job
+            Write-Host "=== Packaging heartbeat $(Get-Date) ==="
+            Get-Process rustc,cargo,link,cl,python,uv,pyinstaller -ErrorAction SilentlyContinue |
+              Select-Object ProcessName,Id,CPU,WorkingSet64 |
+              Format-Table -AutoSize
+            Start-Sleep -Seconds 30
+          }
+
+          Receive-Job $job
+          if ($job.State -ne "Completed") {
+            throw "EXE build failed"
+          }
+          Remove-Job $job
 
       - name: Check EXE
         shell: pwsh
         run: |
-          if (-not (Test-Path dist/BACUP.exe)) {
-            throw "BACUP.exe not found"
+          if (!(Test-Path "dist/BACUP.exe")) {
+            throw "BACUP.exe was not generated"
           }
-          Get-ChildItem dist -Recurse
+          Get-Item "dist/BACUP.exe" |
+            Select-Object Name,Length,FullName
+          Get-FileHash "dist/BACUP.exe" -Algorithm SHA256
 
       - name: Upload build
         uses: actions/upload-artifact@v4
         with:
-          name: BACUP-win64
+          name: BACUP-Windows-x64
           path: dist/
-          if-no-files-found: error
+          compression-level: 0
           retention-days: 7
+          if-no-files-found: error
