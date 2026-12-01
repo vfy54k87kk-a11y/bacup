@@ -1,4 +1,5 @@
 
+
 name: Build BACUP EXE
 
 on:
@@ -13,7 +14,7 @@ jobs:
     timeout-minutes: 180
 
     env:
-      CARGO_TERM_COLOR: always
+      CARGO_TERM_COLOR: never
       CARGO_BUILD_JOBS: 2
       PYTHONUNBUFFERED: "1"
       MODBOX21_ONEFILE: "1"
@@ -59,66 +60,142 @@ jobs:
           git submodule status --recursive
           Get-PSDrive C
           Get-PSDrive D
+
           if (!(Test-Path "bacup/BACUP.spec")) {
             throw "BACUP.spec missing"
           }
-          if (!(Test-Path "py_creation_lib")) {
-            throw "py_creation_lib missing"
+
+          if (!(Test-Path "py_creation_lib/Cargo.toml")) {
+            throw "py_creation_lib Cargo.toml missing"
           }
+
+          Write-Host "Source check completed"
 
       - name: Install dependencies
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Continue"
+
           $job = Start-Job -ScriptBlock {
             param($root)
+
+            $ErrorActionPreference = "Continue"
+            $PSNativeCommandUseErrorActionPreference = $false
+
             Set-Location $root
-            uv sync --verbose
-            if ($LASTEXITCODE -ne 0) {
-              throw "uv sync failed"
+
+            uv sync --verbose 2>&1 |
+              ForEach-Object { $_.ToString() }
+
+            $code = $LASTEXITCODE
+
+            if ($code -ne 0) {
+              throw "uv sync failed with exit code $code"
             }
           } -ArgumentList (Get-Location).Path
 
-          while ($job.State -eq "Running" -or $job.State -eq "NotStarted") {
-            Receive-Job $job
+          while ($job.State -in @("Running", "NotStarted")) {
+            Receive-Job $job -ErrorAction Continue
+
             Write-Host "=== Build heartbeat $(Get-Date) ==="
+
             Get-Process rustc,cargo,link,cl,python,uv -ErrorAction SilentlyContinue |
-              Select-Object ProcessName,Id,CPU,WorkingSet64 |
+              Select-Object ProcessName,Id,CPU,@{
+                Name = "RAM_MB"
+                Expression = {
+                  [math]::Round($_.WorkingSet64 / 1MB, 1)
+                }
+              } |
               Format-Table -AutoSize
+
+            Get-PSDrive D |
+              Select-Object Name,@{
+                Name = "Free_GB"
+                Expression = {
+                  [math]::Round($_.Free / 1GB, 2)
+                }
+              } |
+              Format-Table -AutoSize
+
             Start-Sleep -Seconds 30
           }
 
-          Receive-Job $job
-          if ($job.State -ne "Completed") {
+          Receive-Job $job -ErrorAction Continue
+
+          $state = $job.State
+
+          Write-Host "Dependency job state: $state"
+
+          Remove-Job $job -Force
+
+          if ($state -ne "Completed") {
             throw "Dependency installation failed"
           }
-          Remove-Job $job
+
+          Write-Host "Dependencies installed successfully"
 
       - name: Build BACUP EXE
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Continue"
+
           $job = Start-Job -ScriptBlock {
             param($root)
+
+            $ErrorActionPreference = "Continue"
+            $PSNativeCommandUseErrorActionPreference = $false
+
             Set-Location $root
-            uv run --with pyinstaller pyinstaller bacup/BACUP.spec --noconfirm
-            if ($LASTEXITCODE -ne 0) {
-              throw "PyInstaller failed"
+
+            uv run --with pyinstaller pyinstaller bacup/BACUP.spec --noconfirm 2>&1 |
+              ForEach-Object { $_.ToString() }
+
+            $code = $LASTEXITCODE
+
+            if ($code -ne 0) {
+              throw "PyInstaller failed with exit code $code"
             }
           } -ArgumentList (Get-Location).Path
 
-          while ($job.State -eq "Running" -or $job.State -eq "NotStarted") {
-            Receive-Job $job
+          while ($job.State -in @("Running", "NotStarted")) {
+            Receive-Job $job -ErrorAction Continue
+
             Write-Host "=== Packaging heartbeat $(Get-Date) ==="
+
             Get-Process rustc,cargo,link,cl,python,uv,pyinstaller -ErrorAction SilentlyContinue |
-              Select-Object ProcessName,Id,CPU,WorkingSet64 |
+              Select-Object ProcessName,Id,CPU,@{
+                Name = "RAM_MB"
+                Expression = {
+                  [math]::Round($_.WorkingSet64 / 1MB, 1)
+                }
+              } |
               Format-Table -AutoSize
+
+            Get-PSDrive D |
+              Select-Object Name,@{
+                Name = "Free_GB"
+                Expression = {
+                  [math]::Round($_.Free / 1GB, 2)
+                }
+              } |
+              Format-Table -AutoSize
+
             Start-Sleep -Seconds 30
           }
 
-          Receive-Job $job
-          if ($job.State -ne "Completed") {
+          Receive-Job $job -ErrorAction Continue
+
+          $state = $job.State
+
+          Write-Host "Packaging job state: $state"
+
+          Remove-Job $job -Force
+
+          if ($state -ne "Completed") {
             throw "EXE build failed"
           }
-          Remove-Job $job
+
+          Write-Host "EXE build completed"
 
       - name: Check EXE
         shell: pwsh
@@ -126,8 +203,10 @@ jobs:
           if (!(Test-Path "dist/BACUP.exe")) {
             throw "BACUP.exe was not generated"
           }
+
           Get-Item "dist/BACUP.exe" |
             Select-Object Name,Length,FullName
+
           Get-FileHash "dist/BACUP.exe" -Algorithm SHA256
 
       - name: Upload build
